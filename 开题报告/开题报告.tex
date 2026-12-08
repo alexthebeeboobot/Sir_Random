@@ -1,0 +1,143 @@
+% !TEX program = xelatex
+% 概率与数理统计课程大作业 · 开题报告（不超过两页）
+\documentclass[10pt,a4paper,fontset=windows]{ctexart}
+\usepackage[top=2.0cm,bottom=2.0cm,left=2.2cm,right=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{positioning}
+\setlist{nosep,leftmargin=1.8em,itemsep=0.4ex}
+\emergencystretch=1em
+\ctexset{
+  section={format={\large\bfseries}, beforeskip=0.7ex, afterskip=0.4ex},
+  subsection={format={\normalsize\bfseries}, beforeskip=0.5ex, afterskip=0.3ex}
+}
+\setlength{\parindent}{2em}
+\setlength{\parskip}{0.3ex}
+\pagestyle{plain}
+\setlength{\abovedisplayskip}{3pt plus 1pt minus 1pt}
+\setlength{\belowdisplayskip}{3pt plus 1pt minus 1pt}
+
+\begin{document}
+
+\begin{center}
+{\Large\bfseries 随机 SIR 模型与真实传染病数据分析}\\[0.25em]
+{\normalsize 概率与数理统计课程大作业 \ ·\ 开题报告}\\[0.4em]
+{\small 组员：韩泽宇\, 刘鸿兴 \quad 日期：2026 年 12 月 1 日}
+\end{center}
+\hrule
+\vspace{0.4em}
+
+\section{选题背景与问题的重要性}
+
+传染病传播是概率统计的经典应用场景，即基于合理的数学建模解释或预测疫情，比如回答其\textbf{“是否会暴发？峰值多高？何时结束？”}等问题。
+经典 SIR 仓室模型（Kermack--McKendrick, 1927）是流行病学理论基石，但它\textbf{只描述平均趋势}，无法对上述问题给出进一步细化的答案。
+本项目引入\textbf{随机 SIR 模型}（连续时间 Markov 链），结合真实传染病数据估计参数并评估模型表现，并综合运用课堂知识与其它相关手段（随机变量与分布、参数估计与置信区间、贝叶斯推断等）
+，定量回答确定性模型无法回答的问题，兼具理论意义与现实意义。
+
+\section{课题流程与相关方法}
+
+本项目将遵循以下设计逻辑与预期流程有序推进：
+
+\begin{center}\vspace{-0.8em}
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=2pt, minimum height=1.9em, font=\small, inner sep=5pt},
+  arr/.style={-stealth, thick}]
+\node[box] (a) {1.\ 确定性 SIR};
+\node[box, right=4mm of a] (b) {2.\ 局限性};
+\node[box, right=4mm of b] (c) {3.\ 设计模型};
+\node[box, right=4mm of c] (d) {4.\ 程序模拟与拟合尝试};
+\node[box, right=4mm of d] (e) {5.\ 统计推断，评估模型表现};
+\draw[arr] (a) -- (b); \draw[arr] (b) -- (c);
+\draw[arr] (c) -- (d); \draw[arr] (d) -- (e);
+\end{tikzpicture}\vspace{-0.5em}
+\end{center}
+
+\subsection{传统（确定性）SIR 模型}
+
+人群分为易感者 $S$、感染者 $I$、移除者 $R$ 三个仓室，$S+I+R=N$，状态转移 $S\to I\to R$ 由微分方程描述：
+$$
+\frac{dS}{dt}=-\frac{\beta SI}{N},\qquad
+\frac{dI}{dt}=\frac{\beta SI}{N}-\gamma I,\qquad
+\frac{dR}{dt}=\gamma I,
+$$
+其中 $\beta$ 为传染率、$\gamma$ 为康复率（平均病程 $1/\gamma$），基本再生数 $R_0=\beta/\gamma$。确定性模型给出\textbf{阈值理论}（$R_0>1$ 疫情暴发，$R_0<1$ 自然消退，对应群体免疫阈值 $1-1/R_0$）与最终规模方程 $R(\infty)/N=1-\exp(-R_0\,R(\infty)/N)$。
+
+\subsection{局限性——确定性模型无法解释的问题}
+
+确定性 ODE 是随机过程的均值极限（Kurtz, 1970），只保留平均趋势、丢失全部方差信息：
+(1)~\textbf{早期随机性}：初始感染者很少时疫情可能随机灭绝，分支过程近似给出 $P(\text{灭绝})\approx(1/R_0)^{I_0}$，如 $R_0=3,\ I_0=1$ 时约 $33\%$ 的疫情自行熄灭，而确定性模型只要 $R_0>1$ 就必然暴发；
+(2)~\textbf{整数效应}：$I(t)$ 实际为整数，感染者为个位数时连续近似失真；
+(3)~\textbf{无方差、无置信}：无法给出峰值、结束时间的置信区间；
+(4)~\textbf{单一结局}：真实最终规模是一个偏态甚至双峰的分布（小规模熄灭 \emph{vs.} 大规模暴发），确定性模型只给一个值；
+(5)~\textbf{参数被当作常数}：$\beta,\gamma$ 由数据估计、本身不确定，且随干预时变。
+
+\subsection{改进——将固定变量修正为随机变量}
+
+\textbf{核心修正}：将 $S(t),I(t),R(t)$ 从普通实值函数变为\textbf{整数随机过程}，状态仅在事件发生时改变，事件以``率''随机触发：
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+事件 & 状态变化 & 单位时间发生率 \\
+\midrule
+一人被感染 & $(S,I,R)\to(S-1,I+1,R)$ & $\lambda=\beta SI/N$ \\
+一人康复 & $(S,I,R)\to(S,I-1,R+1)$ & $\mu=\gamma I$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+总事件率 $a=\lambda+\mu$，到下一事件的等待时间 $\tau\sim\mathrm{Exp}(a)$（无记忆性），事件类型按 $\lambda/a$、$\mu/a$ 抽样——由此得到\textbf{连续时间 Markov 链}（CTMC），状态概率 $p(t)$ 满足 $\frac{dp}{dt}=p\,Q$（$Q$ 为生成矩阵）。
+
+\textbf{第二层修正}：将 $\beta,\gamma$ 视为带先验分布的随机变量（贝叶斯层次模型），并允许 $\beta(t)$ 分段常数刻画干预。修正后，我们希望利用模型回答：灭绝概率、暴发概率、最终规模与峰值分布、$I(t)$ 的置信区间、$R_0$ 的后验分布。
+
+\subsection{模型计算与拟合方法}
+
+\textbf{模拟}：(i) Gillespie 直接法精确模拟事件序列；(ii) 离散时间链二项近似（步长 $\Delta t$，感染概率 $p_{\mathrm{inf}}=1-e^{-\beta I\Delta t/N}$，抽取 $K_{\mathrm{inf}}\sim\mathrm{Bin}(S,p_{\mathrm{inf}})$），$\Delta t\to0$ 时收敛于 CTMC。每组参数 Monte Carlo 重复 $10^3\sim10^4$ 次估计统计分布，并检查 $\Delta t$ 与重复次数的收敛性。
+
+\textbf{拟合}：对每日新增感染 $y_1,\dots,y_T$，取 $\Delta t=1$ 天，链二项模型给出可解析似然
+$$
+y_t\mid S_{t-1},I_{t-1}\ \sim\ \mathrm{Binomial}\Big(S_{t-1},\ 1-e^{-\beta I_{t-1}/N}\Big),
+$$
+用\textbf{最大似然估计} $\beta,\gamma$，以 Fisher 信息矩阵（或 profile likelihood）构造置信区间；进一步用 \textbf{MCMC}（Metropolis--Hastings / PyMC）获得参数后验分布与贝叶斯预测区间；以 AIC/BIC 比较模型（确定性拟合 \emph{vs.} 随机模型；$\beta$ 时变与否）。工具：Python（numpy / scipy / matplotlib）。
+
+\subsection{结合真实传染病数据的评估方法}
+
+\textbf{评估指标}：(1) 拟合优度——均值曲线与 95\% 预测区间叠加真实曲线；(2) 区间校准——实际值落入预测区间的比例是否 $\approx95\%$；(3) 样本外预测——前 $k$ 天拟合、后 $T-k$ 天验证，比较两模型的 RMSE/MAE 与概率评分 CRPS；(4) 概率评估——由早期数据计算 $P(\text{暴发}\mid\text{数据})$ 并与真实结局对照；(5) 参数验证——$R_0$ 与文献值对照（流感 $R_0\approx1.3\sim2$）；(6) 稳健性——$\Delta t$、模拟次数与先验的敏感性分析。
+
+\textbf{预期}：随机模型在区间覆盖率与概率预测上显著优于确定性模型。
+
+\section{可用数据集}
+
+\begin{center}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llll@{}}
+\toprule
+数据集 & 规模与粒度 & 用途 & 来源 \\
+\midrule
+英国寄宿学校流感 1978 & $N=763$，每日新增 & 主实验：估计—拟合—评估 & BMJ 文献 见[6] \\
+某地 COVID-19 早期疫情 & 每日新增/累计 & 拓展：时变 $\beta$、干预 & 卫健委 / JHU CSSE \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+首选寄宿学校流感：封闭人群、计数完整、无干预，与 SIR 假设（封闭、随机混合、康复免疫）高度吻合；COVID-19 数据用于时变传染率与干预拓展。
+
+\section{计划步骤与分工}
+
+\textbf{计划}：12.1 提交开题报告；12.2--12.9 模型实现，期间并行完成数据收集（与清洗，如有必要）；12.9--12.12 统计分析与模型诊断、评估；12.12--12.14 评估实验、可视化并准备展示； 
+结题报告在流程推进的同时同步撰写。
+
+\textbf{分工（仍待商榷）}：暂定将“模型描述 + 模拟程设”，与下游的“真实数据拟合 + 评估”分工两人，其余的撰写、汇报工作则应当共同完成。
+
+{\footnotesize
+\setlength{\parskip}{0pt}
+\setlength{\parindent}{0pt}
+\textbf{参考文献}\par\vspace{0.1em}
+[1] W. O. Kermack, A. G. McKendrick. A contribution to the mathematical theory of epidemics. \textit{Proc. R. Soc. Lond. A}, 1927, 115: 700--721.\par
+[2] H. Andersson, T. Britton. \textit{Stochastic Epidemic Models and Their Statistical Analysis}. Springer, 2000.\par
+[3] P. Whittle. The outcome of a stochastic epidemic---a note on Bailey's paper. \textit{Biometrika}, 1955, 42: 116--122.\par
+[4] S. Cauchemez et al. A Bayesian MCMC approach to study transmission of influenza. \textit{J. R. Stat. Soc. B}, 2004, 66: 667--686.\par
+[5] C. E. Mills et al. Transmissibility of 1918 pandemic influenza. \textit{Nature}, 2004, 432: 904--906.\par
+[6] CDSC (UK). Influenza in a boarding school. \textit{Br. Med. J.}, 1978, 1: 587.（原始数据）\par}
+
+\end{document}
