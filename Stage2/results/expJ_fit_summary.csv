@@ -1,0 +1,13 @@
+﻿quantity,method,est,lo,hi,note
+beta,HMM-MLE,2.0562,1.8568,2.2769,Wald（log 空间）
+gamma,HMM-MLE,0.6546,0.6076,0.7052,Wald（log 空间）
+R0,HMM-MLE delta,3.1411,2.7869,3.5403,delta 法
+R0,FP（最终规模 512/763）,1.6569,1.5881,1.7256,delta 法
+beta,profile,2.0562,1.8539,2.2736,profile 似然
+gamma,profile,0.6546,0.607,0.7045,profile 似然
+R0,profile,3.1411,2.7865,3.54,profile 似然
+beta,bootstrap,2.0562,1.8811,2.3229,B=100 参数 bootstrap
+gamma,bootstrap,0.6546,0.6226,0.7096,B=100 参数 bootstrap
+R0,bootstrap,3.1411,2.7722,3.5683,B=100 参数 bootstrap
+R0,ABC,2.3602,1.8692,2.8403,百分位可信区间
+R0,MCMC,3.1464,2.7663,3.548,百分位可信区间

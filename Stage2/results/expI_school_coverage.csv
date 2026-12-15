@@ -1,0 +1,4 @@
+﻿target,coverage,median_width
+beta,1.0,0.332
+gamma,0.975,0.0837
+R0,1.0,0.7239

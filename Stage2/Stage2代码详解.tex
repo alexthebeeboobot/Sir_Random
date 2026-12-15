@@ -1,0 +1,341 @@
+% !TeX program = xelatex
+\documentclass[12pt]{ctexart}
+
+\usepackage[a4paper,margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage[hidelinks]{hyperref}
+
+\ctexset{
+  section = {format = \large\bfseries\heiti},
+  subsection = {format = \normalsize\bfseries\heiti},
+}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\fn}[1]{\texttt{#1}}
+
+\title{\textbf{Stage2 代码详解}\\[0.3em]
+\large 统计推断模块与实验 G--L 的完整实现讲解}
+\author{概率与数理统计课程大作业}
+\date{2026 年 12 月}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文档逐函数、逐实验地讲解 Stage2 的全部代码：\code{stage2\_inference.py}（统计推断原语库，约 556 行）与 \code{stage2\_experiments.py}（实验 G--L 编排脚本，约 1160 行）。每个函数给出签名、参数、算法步骤、实现细节、理论依据与调用关系；每个实验给出代码流程、关键设计点与输出。文档末尾附``函数--实验使用索引表''与代码设计的三条主线。
+\end{abstract}
+
+\tableofcontents
+
+\section{全局图景：两个文件的职责与数据流}
+
+\begin{itemize}
+  \item \code{stage2\_inference.py}：只提供可复用的统计推断函数（似然、优化、区间、采样、评分），\textbf{不含任何实验逻辑与实验常量}。模块顶部通过 \code{sys.path} 注入 Stage1 目录，直接复用 \code{sir\_models} 的四个函数：\code{final\_size\_theory}（最终规模方程）、\code{extinction\_prob\_theory}（灭绝概率）、\code{deterministic\_solution}（确定性 ODE）、\code{gillespie}（CTMC 精确模拟）。
+  \item \code{stage2\_experiments.py}：定义实验常量（$N=763$ 等）、公共工具函数、六个实验函数（\code{exp\_G} 至 \code{exp\_L}）与 \code{main} 入口。每个实验都是同一条管线：读/造数据 $\to$ 构造负对数似然闭包 $\to$ \code{fit\_mle} 拟合 $\to$ 各方法出区间 $\to$ 写 CSV $\to$ 画图。
+\end{itemize}
+
+典型数据流：\code{simulate\_episode}（造数据）$\to$ \code{loglik\_*}（似然）$\to$ \code{fit\_mle}（估计）$\to$ \code{wald\_ci / profile\_ci / bootstrap\_ci}（区间）$\to$ \code{write\_csv / save\_fig}（落盘）。
+
+\section{stage2\_inference.py 逐函数}
+
+\subsection{数值基础：阶乘对数查找表与 \code{\_logbinom}}
+
+模块顶部构造查找表：
+\begin{verbatim}
+_MAXN = 3000
+_LG = np.append([0.0], np.cumsum(np.log(np.arange(1, _MAXN + 2))))
+\end{verbatim}
+性质：\code{\_LG[i] = log(i!)}。验证：\code{\_LG[0] = log(0!) = 0}；\code{\_LG[1] = 0 + log 1 = 0}；\code{\_LG[2] = log 1 + log 2 = log(2!)}，以此类推。
+
+\code{\_logbinom(k, n, p)} 是向量化的 $\log \mathrm{Bin}(k;n,p)$：
+\begin{enumerate}
+  \item 三个输入先 \code{broadcast\_arrays} 成同形数组，用掩码 \code{ok} 筛出合法组合（$0\le k\le n$、$n\ge0$、$0<p<1$），非法位置置 $-\infty$；
+  \item 小 $n$（$n<3000$）走查找表：$\log\binom{n}{k} = \mathit{LG}[n]-\mathit{LG}[k]-\mathit{LG}[n-k]$，再补 $k\log p + (n-k)\log(1-p)$；大 $n$ 走 \code{gammaln} 精确公式；
+  \item 边界情形单独处理：$p=0$ 且 $k=0$ 时置 $0$，$p=1$ 且 $k=n$ 时置 $0$（否则 $0\cdot\log 0$ 产生 NaN）。
+\end{enumerate}
+\textbf{为什么值得这个功夫}：实验 G/H/I 的似然被调用几十万次，\code{scipy.stats.binom.logpmf} 会慢一个量级；查找表把组合数计算压成两次数组索引。
+
+\subsection{数据生成器}
+
+\subsubsection{\code{simulate\_episode(N, beta, gamma, I0, T, seed)}}
+
+生成一条 $\Delta t=1$ 链二项轨迹。循环体：
+\begin{verbatim}
+p_rec = 1.0 - np.exp(-gamma)
+for t in range(T):
+    p_inf = 1.0 - np.exp(-beta * I / N) if I > 0 else 0.0
+    K = int(rng.binomial(I, p_rec))      # 先抽康复
+    y = int(rng.binomial(S, p_inf))      # 再抽感染
+    S -= y
+    I += y - K
+\end{verbatim}
+返回值 \code{dict} 的字段：\code{y}（每日新增）、\code{K}（每日康复）、\code{I}（每日末在床）、\code{S}（每日初易感，由累计新增反推 \code{S\_arr = (N-I0) - cum}）、\code{final\_size}（总新增感染数）、\code{peak}、\code{peak\_day}。\textbf{注意}：\code{S\_arr} 是``每日初易感''口径，与似然内部的反推完全一致——保证模拟器与似然对同一批数据的解读相同。抽样顺序（先康复后感染）与 Stage1 \code{chain\_binomial} 完全一致。
+
+\subsubsection{\code{predict\_ensemble(S0, I0, N, beta, gamma, T\_horizon, n\_sims, seed)}}
+
+同一更新规则但向量化：\code{S}、\code{I} 是长度 \code{n\_sims} 的数组，\code{rng.binomial} 一次对全部轨迹抽样，返回 \code{(n\_sims, T\_horizon)} 的每日在床矩阵。预测需要 2000 条轨迹，逐条 Python 循环太慢，向量化是关键技术。
+
+\subsection{似然一：\code{loglik\_complete}}
+
+签名：\code{loglik\_complete(y, K, N, beta, gamma, I0)}。完整数据（$y$、$K$ 均观测）时的对数似然：
+\begin{equation}
+  \log L = \sum_t \Bigl[\log\mathrm{Bin}(y_t; S_{t-1}, p^{\mathrm{inf}}) + \log\mathrm{Bin}(K_t; I_{t-1}, p^{\mathrm{rec}})\Bigr].
+\end{equation}
+实现三步：
+\begin{enumerate}
+  \item 入口守卫：$\beta\le0$ 或 $\gamma\le0$ 返回 $-\infty$；
+  \item 状态反推：\code{cumY = [0, cumsum(y)[:-1]]}，\code{S = N - I0 - cumY}；\code{I\_prev = I0 + [0, cumsum(y-K)[:-1]]}；
+  \item 状态守卫：\code{S}、\code{I\_prev}、\code{y}、\code{K} 任一出现负值返回 $-\infty$（该参数组合下数据不可能出现）；
+  \item 累加两个 \code{\_logbinom} 的 \code{sum}。
+\end{enumerate}
+
+\subsection{似然二：\code{loglik\_school}（HMM 前向算法，模块最精巧的函数）}
+
+签名：\code{loglik\_school(I\_obs, N, beta, gamma, I0, s\_lower=None, return\_states=False)}。仅观测每日末在床人数 $I_t$ 时的\textbf{精确}似然。
+
+\textbf{状态空间与索引偏移}：隐状态 $S$ 取值 $[\mathit{lo},\ N-I_0]$，其中 $\mathit{lo} = s_{\mathrm{lower}}$ 或 0；数组 \code{loga} 的索引 0 对应 $S=\mathit{lo}$，一切数组运算都带这个偏移。初始化：\code{loga} 在 $S=N-I_0$ 处置 0（$\log 1$），即第 0 天易感数确定。
+
+\textbf{单步递推核心}（第 $t$ 天）：
+\begin{verbatim}
+dI = b_obs - I_prev                    # 观测给出的在床变化量
+p_inf = 1.0 - np.exp(-beta * I_prev / N)
+log_p, log_q = np.log(p_inf), np.log1p(-p_inf)
+# 枚举 y：K = y - dI 必须落在 [0, I_prev]
+y_lo, y_hi = max(0, dI), dI + I_prev
+for y in range(y_lo, y_hi + 1):
+    K = y - dI
+    logK = logC[I_prev]-logC[K]-logC[I_prev-K] \
+           + K*log(p_rec) + (I_prev-K)*log1p(-p_rec)
+    a_lo, a_hi = max(lo, s_lo-y), s_hi-y     # 目标状态范围
+    scu = np.arange(a_lo, a_hi+1)            # S_cu = S_pr - y
+    spr = scu + y
+    lby = logC[spr]-logC[y]-logC[spr-y] \
+          + (y*log_p if y>0 else 0.0) + (spr-y)*log_q
+    new[scu-lo] = np.logaddexp(new[scu-lo], loga[spr-lo] + lby + logK)
+\end{verbatim}
+逐步解释：
+\begin{enumerate}
+  \item 观测 $I_t$ 使 $y$ 与 $K$ 互相锁定：$I_t-I_{t-1}=y-K$，所以 $K = y - (I_t-I_{t-1})$ 被\textbf{唯一确定}。$y$ 的合法范围 $[\max(0,\Delta I),\ \Delta I+I_{t-1}]$：下界来自 $K\ge0$，上界来自 $K\le I_{t-1}$；
+  \item 转移概率 = 感染二项（$y$ 人从 $S_{pr}$ 中被感染）$\times$ 康复二项（$K$ 人从 $I_{t-1}$ 中康复）；
+  \item \code{new[scu-lo] = logaddexp(...)} 把到达同一目标状态 $S_{cu}$ 的所有前驱 $S_{pr}$ 的贡献在 log 域安全相加——这正是前向算法递推 $\alpha_t(s)=\sum_{s'}\alpha_{t-1}(s')T(s'\to s)$ 的向量化实现（对每个 $y$ 一次处理一整段连续状态）；
+  \item \textbf{有限支撑收缩}：每步记录 \code{loga} 有限值的首尾（\code{s\_lo/s\_hi}），下一步只枚举支撑内的状态。流感数据约束强、支撑窄，这是单次似然 61 ms 的关键。
+\end{enumerate}
+
+\textbf{守卫与边界}：
+\begin{itemize}
+  \item 某步递推后 \code{loga} 全为 $-\infty$（观测与参数不相容）$\to$ 返回 $-\infty$，优化器自动避开该区域；
+  \item $\gamma$ 极大时 $p^{\mathrm{rec}}$ 下溢为 0，钳到 \code{1e-300} 防止 $\log 0=\mathrm{NaN}$；$\beta$ 极大时 $p^{\mathrm{inf}}$ 同理；
+  \item \code{return\_states=True} 时把每步的 \code{loga} 副本存进列表返回——即\textbf{滤波分布} $\log P(S_t\mid I_{1..t})$，实验 J/K 的预测初始化正是取它的最后一行（\code{filtered\_S} 归一化）。前向算法的副产品，无需额外计算。
+\end{itemize}
+
+\textbf{条件化陷阱}：$s_{\mathrm{lower}}$ 并非纯计算捷径——加入它等价于把``最终感染 $\le N-\mathit{lo}$''条件化进模型，会改变 MLE（流感数据实测 $\hat R_0$ 从 3.14 漂到 1.77）。主分析因此用全状态空间。
+
+\subsection{似然三：\code{loglik\_incidence\_tvb}（实验 L 专用）}
+
+签名：\code{loglik\_incidence\_tvb(y, N, beta1, beta2, gamma, I0, cp)}。仅观测每日新增时的似然：$\gamma$ 由外部给定，$I_t$ 用确定性递推 $I_t = I_{t-1}+y_t-\gamma I_{t-1}$ 重构，$S_t$ 由累计新增反推；$\beta$ 分段常数（第 $cp$ 天起为 $\beta_2$，此前为 $\beta_1$）；逐天累加 $\log\mathrm{Bin}(y_t; S_t, p^{\mathrm{inf}})$。
+
+\subsection{优化与协方差}
+
+\subsubsection{\code{numerical\_hessian(f, x, h=1e-3)}}
+
+中心差分数值 Hessian：对角线 $(f(x+e)-2f(x)+f(x-e))/h^2$，交叉项四角差分 $(f(x+e_i+e_j)-f(x+e_i-e_j)-f(x-e_i+e_j)+f(x-e_i-e_j))/(4h^2)$。二维时共 9 次函数求值。
+
+\subsubsection{\code{fit\_mle(nll\_fn, starts)}}
+
+核心优化器。步骤：
+\begin{enumerate}
+  \item 对每个起点（默认 $(\log1.5,\log0.5)$、$(\log0.8,\log0.2)$、$(\log2.5,\log1.0)$）先 Nelder--Mead 粗搜（免导数、\code{xatol=1e-7, fatol=1e-10, maxiter=3000}）再 BFGS 精修（\code{gtol=1e-8}）；
+  \item 取负对数似然最小的结果（多起点防局部极值；任何起点失败用 \code{try/except} 跳过）；
+  \item 数值 Hessian $\to$ \code{cov = inv(H)}（奇异时退化 \code{pinv}）$\to$ \code{se = sqrt(clip(diag(cov), 0))}。
+\end{enumerate}
+返回 \code{dict(theta, nll, hess, cov, se)}，其中 \code{theta} 与 \code{se} 均在 \textbf{log 空间}。理论依据：$\hat\theta$ 渐近 $N(\theta_0, I(\theta_0)^{-1})$，观测信息矩阵 $-\nabla^2\ell(\hat\theta)$ 的逆估计协方差。
+
+\subsection{区间构造}
+
+\subsubsection{\code{wald\_ci(theta, se, level=0.95)}}
+
+log 空间 $\hat\theta \pm z_{1-\alpha/2}\,SE$，\code{exp} 回原空间——得到乘性（对数正态形状）区间。
+
+\subsubsection{\code{r0\_delta\_ci(theta, cov, level=0.95)}}
+
+利用 $\log R_0 = \theta_1-\theta_2$ 是 log 空间参数的线性组合：$v = \mathrm{cov}_{11}+\mathrm{cov}_{22}-2\mathrm{cov}_{12}$，区间 $(\exp(lr-z\sqrt v), \exp(lr+z\sqrt v))$，另返回点估计 $\exp(lr)$。
+
+\subsubsection{\code{profile\_ci}（profile 似然区间）}
+
+签名：\code{profile\_ci(nll\_fn, theta\_mle, index, se\_all, alpha, width=6.0, n\_points=12)}。实现：
+\begin{enumerate}
+  \item 阈值 \code{thresh = 0.5 * chi2.ppf(1-alpha, 1)}（95\% 时 1.9207，即 Wilks 阈值 $\chi^2_1/2$）；
+  \item 内层 \code{prof(x)}：固定第 \code{index} 维为 $x$，用 \code{minimize\_scalar}（bounded 黄金分割，边界 $\hat\theta_{\mathrm{other}}\pm4\,SE$）优化另一维，返回最小 nll；
+  \item 外层在 $\hat\theta_i \pm 6\,SE$ 上取 $2\times12+1=25$ 点网格，左右两侧分别找 $\mathrm{prof}-\mathrm{nll}_{\mathrm{mle}}-\mathrm{thresh}$ 的变号点，用 \code{brentq} 精确求根；
+  \item 两个根 $\to$ \code{exp} 返回原空间区间；一个根 $\to$ \code{(exp(lo), None)}；无根 $\to$ \code{(None, None)}。
+\end{enumerate}
+注意：\textbf{返回的已是原空间区间}（内部先 \code{exp}）。
+
+\subsubsection{\code{bootstrap\_ci(fit\_fn, sim\_fn, B, level, cond\_fn, max\_tries=200, seed)}}
+
+参数 bootstrap 的通用骨架。每轮：派生 seed $\to$ \code{sim\_fn} 用 MLE 参数重生成数据 $\to$ \code{cond\_fn} 不满足则重试（最多 200 次）$\to$ \code{fit\_fn} 重估（异常跳过该轮）$\to$ 全部完成后取 $\alpha/2$ 与 $1-\alpha/2$ 分位数。有效样本 $<5$ 抛 \code{RuntimeError}。\code{sim\_fn}/\code{fit\_fn} 是闭包，故完整数据版（I-1）与 HMM 版（J）通用。
+
+\subsection{贝叶斯方法}
+
+\subsubsection{\code{fp\_estimate(z, N)}}
+
+最终规模反解：$z\ge1-0.5/N$ 时（全体感染）连续性修正 $z\leftarrow1-0.5/N$ 防发散；$R_0=-\ln(1-z)/z$；delta 法 $SE(z)=\sqrt{z(1-z)/N}$，$dR/dz=[z/(1-z)+\ln(1-z)]/z^2$，$SE = dR\cdot SE(z)$，区间 $R_0\pm1.96\,SE$。
+
+\subsubsection{\code{abc\_estimate(obs\_stats, sim\_fn, prior\_fn, n\_sims, keep\_frac, seed)}}
+
+拒绝式 ABC：\code{n\_sims} 次先验抽样 + 模拟得到汇总统计量矩阵；各分量除以各自标准差（量纲归一，标准差为 0 的分量置 1）；计算标准化欧氏距离，返回距离最小的 \code{n\_sims*keep\_frac} 个\textbf{参数样本}（后验中位数/分位由调用方算）。
+
+\subsubsection{\code{mh\_sample(logpost\_fn, x0, n\_iter, step, tune, seed)}}
+
+手写随机游走 Metropolis--Hastings。接受步用对数形式：
+\begin{verbatim}
+prop = x + step * rng.standard_normal(d)
+lp_p = logpost_fn(prop)
+if np.isfinite(lp_p) and (lp_p >= lp or np.log(rng.random()) < lp_p - lp):
+    x, lp = prop, lp_p
+\end{verbatim}
+（对称提议下接受率 $\min(1,e^{\Delta})$ 的对数版，避免 \code{exp} 溢出。）前 \code{tune} 步每 200 步按窗口接受率自适应调步长：\code{step *= exp((rate-0.25)/40)}，钳在 $[10^{-4},1]$——接受率高于目标 0.25 说明步长太小、反之太大。返回完整链、总接受率、逐步 logpost（供诊断）。
+
+\subsection{预测评分与确定性对照}
+
+\subsubsection{\code{crps\_sample(samples, obs)}}
+
+CRPS 样本版 $\mathbb E|X-\mathrm{obs}| - \tfrac12\mathbb E|X-X'|$。第二项是 $O(m^2)$ 的两两距离矩阵，$m>1200$ 时先子采样到 1200（固定 seed 保证可复现）。
+
+\subsubsection{\code{fit\_ode\_lsq(I\_obs, N, T\_days, x0)}}
+
+确定性 ODE 最小二乘对照。\code{sse} 函数解确定性 SIR（\code{n\_points=T+1}，取 $I[1:]$ 与观测对齐求残差平方和），双起点 Nelder--Mead 优化 log 空间三参数 $(\log\beta,\log\gamma,\log I_0)$。返回 $\beta,\gamma,I_0,\mathrm{SSE}$ 与拟合曲线。
+
+\section{stage2\_experiments.py 逐模块}
+
+\subsection{常量与 IO 工具}
+
+模块顶部常量：\code{N=763}、\code{GAMMA=0.5}（平均病程 2 天）、\code{BETA\_BASE=1.5}（$R_0=3$）、\code{I0\_BASE=3}、\code{CUTOFF=38}（$N$ 的 5\%，Stage1 暴发判据）、\code{SEED=20261206}。
+
+\code{save\_fig}：固定文件名保存到 \code{figures/}（\code{dpi=150, bbox\_inches="tight"}），每次运行覆盖同名文件。\code{write\_csv}：\code{utf-8-sig} 编码（带 BOM，Excel 直接打开中文不乱码）。\textbf{种子体系}：所有实验共享 \code{SEED}，不同实验用不同偏移（G 用 \code{SEED+m}、H 用 \code{SEED+10000+m}、I 主循环 \code{SEED+30000+int(R0t*100)+m}、J 的模拟 \code{SEED+95xxx}、K 用 \code{SEED+11xxxx} 等），实验间互不干扰且全部可复现。
+
+\subsection{公共工具函数}
+
+\begin{itemize}
+  \item \code{sim\_conditional}：拒绝采样生成``条件化暴发''的数据集——重复模拟（每次 \code{seed + i*100003} 保证独立）直到 \code{final\_size}$\ge$截断值或 \code{peak}$\ge$阈值，最多 300 次，兜底返回第 301 次模拟。G/H/I/K 的合成数据都从它出；
+  \item \code{fit\_quick}：单起点 Nelder--Mead、\textbf{不计算 Hessian} 的快速版拟合——bootstrap 内部要重估上百次，用不起完整 \code{fit\_mle}；
+  \item \code{r0\_from\_theta}：\code{exp(theta[0]-theta[1])}，log 空间参数到 $R_0$ 的一行转换；
+  \item \code{profile\_r0}：$R_0$ 的 profile 区间。重参数化技巧：$(r,g)=(\log\beta-\log\gamma,\ \log\gamma)$，\code{nll\_r} 内部映射回 $(r+g,\ g)$；对 $(r,g)$ 数值 Hessian 得到 SE，再调 \code{profile\_ci} 对第 0 维（即 $r$）做 profile。因为 \code{profile\_ci} 内部已 \code{exp}，返回值直接是 $R_0$ 的区间；
+  \item \code{in\_ci}：真值是否落在区间内（处理 \code{None}）；
+  \item \code{gillespie\_daily}：CTMC 事件模拟（指数等待时间 + 按速率比抽事件类型）按天分箱累加成每日 $(y,K)$——实验 I-3 的``错误世界''数据生成器；
+  \item \code{abc\_r0 / mcmc\_r0}：包装 \code{abc\_estimate / mh\_sample}，把参数样本换算成 $R_0$ 样本，返回中位数 + 2.5\%/97.5\% 分位区间（MCMC 版先 \code{chain[tune:]} 丢弃 burn-in）；
+  \item \code{prior\_wide}：$\beta\sim U(0.4,4.0)$、$\gamma\sim U(0.15,1.2)$ 的宽先验抽样（覆盖 $R_0$ 真值 1.5--4）；
+  \item \code{stats\_fn}：由一次模拟提取 ABC 三个汇总统计量（最终规模$/N$、峰值$/N$、峰值日$/T$）；
+  \item \code{filtered\_S}：把前向算法返回的 log 滤波权重归一化成概率向量（先减 max 再 exp 防下溢）；
+  \item \code{forward\_I}：从给定 $(S_0,I_0)$ 出发的 $\Delta t=1$ 链二项前推 $T$ 天，返回每日末 $I$——预测轨迹引擎。
+\end{itemize}
+
+\subsection{实验 G：MLE 抽样性质}
+
+流程：400 个 \code{sim\_conditional} 数据集（$T=30$，条件化 \code{final\_size}$\ge38$）$\to$ 完整数据 nll 闭包 $\to$ \code{fit\_mle} $\to$ 记录 $\hat\beta,\hat\gamma,\hat R_0$ 与 \code{se\_logbeta/se\_loggamma} $\to$ 汇总均值/SD/偏差/RMSE $\to$ z 分数校准 $\to$ 直方图。
+
+z 分数的代码与含义：
+\begin{verbatim}
+zb = (np.log(np.asarray(ests["beta"]) / BETA_BASE)
+      / np.asarray([r["se_logbeta"] for r in rows]))
+\end{verbatim}
+对每个数据集算 $z=(\log\hat\beta-\log\beta_0)/SE_{\log\hat\beta}$。理论预言：若 MLE 渐近正态且 SE 正确，$z\sim N(0,1)$（均值 0、标准差 1）。实测 0.035/$-$0.009 与 0.976/0.983，同时验证\textbf{无偏性}与\textbf{SE 校准}。在 log 空间算 z 是因为整个推断的参数化就在 log 空间。\code{rows} 里存的 SE 不参与汇总表，专门服务 z 检验。
+
+\subsection{实验 H：四方法同台对比}
+
+外层 200 个数据集（$T=40$），每个数据集依次跑四个方法：
+\begin{itemize}
+  \item MLE：\code{fit\_mle} + \code{r0\_delta\_ci}；
+  \item FP：\code{z = (ep["final\_size"] + I0\_BASE) / N}——\textbf{分子要加 $I_0$}，因为 \code{final\_size} 只含新增感染数，攻击率分子须含初始感染者（易错细节）；
+  \item ABC：\code{obs\_stats} 用该数据集自己的三个统计量，\code{n\_sims=600, keep\_frac=0.04}（比 J 的 5000/0.02 小，因要跑 200 次）；
+  \item MCMC：完整数据 logpost（似然 + $N(0,1.5^2)$ 弱先验的 $\log$ 密度 $-\frac12\theta^2/1.5^2$），1500 迭代、burn 500，起点用真值。
+\end{itemize}
+每数据集每方法写一行（含 \code{time\_s}），汇总 bias/RMSE/coverage/median\_width/mean\_time\_s。图：四色箱线图 + |偏差|/RMSE 双柱图。\textbf{耗时被显式记录}是 H 的隐含产出：FP 几乎零成本但偏差巨大，ABC/MCMC 贵且无优势，MLE 性价比之王。
+
+\subsection{实验 I：覆盖率验证（代码最复杂的实验）}
+
+\textbf{主循环}：$R_0\in\{1.5,2,3,4\}\times150$ 数据集（$\beta_t=R_{0t}\times0.5$）。每个数据集拟合\textbf{一次} MLE，从这一次拟合同时导出 Wald-$\beta$、Wald-$\gamma$、delta-$R_0$、profile-$R_0$（共享 $\hat\theta$ 与 cov，保证可比性），再独立跑 FP、ABC、MCMC。每种 CI 的覆盖标志与宽度存入 \code{cov\_dict}。
+
+\textbf{断点续跑}：每完成一个 $R_0$ 组就把累计覆盖率增量写入 \code{expI\_coverage\_partial.csv}；启动时读回该文件，已全部完成的 $R_0$ 组直接跳过。这是 36 分钟长实验的工程保险。
+
+\textbf{三个子实验}：
+\begin{itemize}
+  \item I-1 bootstrap：$R_0=3$、$M=40$ 数据集、每数据集 $B=80$ 次重模拟重估（\code{sim\_fn} 用 $\hat\theta$ 重生成、\code{fit\_fn} 用 \code{fit\_quick} 单起点、\code{cond\_fn} 要求 \code{final\_size}$\ge38$）；
+  \item I-2 学校 HMM：$M=40$、$T=14$、$I_0=1$、条件化 \code{peak}$\ge50$（参数完全对齐流感场景），nll 换成 \code{loglik\_school}（只喂 \code{ep["I"]}），单起点（起点用真值附近），只算 Wald $\beta$/$\gamma$ 与 delta $R_0$；
+  \item I-3 Gillespie 误设：100 个 CTMC 数据集（\code{gillespie\_daily}），跳过 \code{final\_size}$<38$ 的（剩 44 个有效）与拟合失败的，算 Wald $\beta$ 与 delta $R_0$ 的覆盖率。
+\end{itemize}
+
+\textbf{汇总图}：6 种 CI $\times$ 4 个 $R_0$ 的分组柱状图，柱顶画 $1.96\sqrt{p(1-p)/n}$ 的二项误差棒——覆盖率是频率估计，其抽样标准差就是二项比例的 SE（``覆盖率本身的抽样误差''），红虚线标名义水平 0.95。
+
+\subsection{实验 J：流感 1978 真实数据全流水线}
+
+\begin{enumerate}
+  \item 读 \code{data/flu1978.csv}（\code{utf-8-sig} 去 BOM），抽 \code{in\_bed} 列成 \code{I\_obs}，$T=14$；
+  \item 主拟合：nll 闭包调 \code{loglik\_school}（$I_0=1$ 固定），\code{fit\_mle} 三起点 $\to$ $\hat\beta=2.056$、$\hat\gamma=0.655$；紧接着做 $s_{\mathrm{lower}}=251$ 的敏感性拟合（起点用主拟合 $\hat\theta$，单起点）；
+  \item 区间六连：\code{wald\_ci}（$\beta$、$\gamma$）$\to$ \code{r0\_delta\_ci} $\to$ \code{profile\_ci} + \code{profile\_r0} $\to$ bootstrap（$B=100$，\code{sim\_fn} 用 $(\hat\beta,\hat\gamma)$ 生成 14 天数据，\code{fit\_fn} 用 \code{fit\_quick} + 退化守卫 $\gamma<0.02$ 或 $R_0>100$ 抛异常丢弃，\code{cond\_fn} 峰值 $\ge50$）$\to$ ABC（\code{obs\_stats=(512/763, 298/763, 6/14)}，5000 次模拟保留 2\%）$\to$ MCMC（8000 迭代、tune 3000、step 0.12、burn 3000）；
+  \item $P(\text{暴发}\mid\text{前}k\text{天})$：对 $k\in\{3,5,7,10\}$ 带弱先验的 MAP（双起点 NM 最小化 $-\log\mathrm{post}$）$\to$ \code{loglik\_school(return\_states=True)} 取滤波分布 $\to$ \code{filtered\_S} 归一化 $\to$ 抽 $S_k$ 初始化 $\to$ 手工前推 30 天 $\times$ 2000 条 $\to$ \code{finals>=CUTOFF} 的比例；
+  \item 隐含攻击率核对：\code{final\_size\_theory} 得 724，另跑 10000 条无条件模拟数 $P(\text{最终}\ge512)=0.918$ 与暴发分支均值；
+  \item 三张图：\code{figJ\_fit}（观测 + 2000 条暴发分支轨迹的 2.5\%/97.5\% 分位带 + 同参数 ODE + ODE-LSQ）、\code{figJ\_posteriors}（五种 $R_0$ 区间线段图，FP 用橙色虚线竖线）、\code{figJ\_outbreak\_prob}（柱图）。
+\end{enumerate}
+
+\subsection{实验 K：样本外预测}
+
+外层 20 个数据集 $\times k\in\{5,7\}$。随机模型管线：前 $k$ 天 HMM-MLE（单起点，合成数据场景下起点可用真值）$\to$ 滤波分布抽 $S_k$ $\to$ \code{forward\_I} 推 2000 条 $\mathrm{horizon}=T-k$ 的轨迹 $\to$ 预测矩阵上算均值 RMSE/MAE、逐日 2.5\%/97.5\% 分位覆盖率、逐日 CRPS 取平均。确定性管线：\code{fit\_ode\_lsq} 拟合前 $k$ 天 $\to$ 解 ODE 到 $T$ 天 $\to$ 第 $k$ 天后与观测比 RMSE/MAE。逐数据集写 \code{expK\_forecast.csv}，均值写 \code{expK\_summary.csv}，双柱图。种子两级派生（\code{SEED+120000+m*10+k} 与 \code{SEED+130000+s}），每条轨迹独立 seed，全套可复现。
+
+\subsection{实验 L：湖北 COVID}
+
+\begin{enumerate}
+  \item 读 \code{data/covid\_hubei.csv} 后\textbf{按日期字符串定位窗口}（\code{idx0="1/24/20"}、\code{idx1="2/11/20"}）而非按行号——文件行序变化不破坏窗口选择；窗口刻意避开 2/12--13 的 +14840 临床诊断口径变更；
+  \item 常数 $\beta$：\code{loglik\_incidence\_tvb}（$\beta_1=\beta_2$ 的退化调用），单起点 \code{fit\_mle}，$\mathrm{AIC}=2\times1+2\,\mathrm{nll}$、$\mathrm{BIC}=\ln(19)\times1+2\,\mathrm{nll}$；
+  \item 分段 $\beta$：变点网格 $\mathrm{cp}\in\{4,\dots,T_c-4\}$（两端各留 4 天保证每段有数据），每个 cp 两个起点 fit，全程记录最小 nll 的 $(\mathrm{cp},\theta,\mathrm{se})$；$k=3$ 个参数（$\beta_1,\beta_2,\mathrm{cp}$）；
+  \item \code{fitted\_means}：拟合曲线的期望值——对每个 $t$ 取 $\beta(t)$，期望新增 $=S_t(1-e^{-\beta I_{t-1}/N})$，$I$、$S$ 用确定性递推更新（与似然内部递推完全一致，保证图与模型自洽）；
+  \item 图：观测折线 + 常数拟合（绿）+ 分段拟合（红）+ 变点竖虚线，标题标 $\Delta\mathrm{AIC}$。
+\end{enumerate}
+
+\subsection{main 入口}
+
+\code{EXPERIMENTS = [("G", exp\_G), ..., ("L", exp\_L)]}；命令行参数逐个校验（只接受 G--L，未知代号报错退出），无参数默认跑全部；按表序执行并打印每实验耗时。运行示例：\code{python -u stage2\_experiments.py J K}。
+
+\section{设计主线}
+
+\begin{enumerate}
+  \item \textbf{原语与实验分离}：inference 模块不知道任何实验的存在（连 $N$ 都不出现），实验脚本通过闭包把场景参数注入原语（\code{nll}、\code{sim\_fn}、\code{cond\_fn} 全是 lambda/闭包）。同一套推断代码同时服务合成数据、学校数据、COVID 数据三种场景。
+  \item \textbf{log 空间贯穿始终}：从 \code{fit\_mle} 的 $\theta$ 到 \code{wald\_ci} 的输入、MCMC 的链、bootstrap 的 fit 输出，全部在 log 空间流转，只有最终展示才 \code{exp} 回原空间。\code{profile\_r0} 的重参数化、delta 法的方差组合都是这一约定的受益者。
+  \item \textbf{可复现与抗崩溃}：全局 SEED + 按实验/数据集/轨迹三级派生的种子体系，加上实验 I 的断点续跑 partial CSV，是长时程 Monte Carlo 实验的工程骨架。
+\end{enumerate}
+
+\section{附录：函数--实验使用索引表}
+
+\begin{table}[h]
+  \centering
+  \small
+  \begin{tabular}{@{}p{5.2cm}p{8.0cm}@{}}
+    \toprule
+    函数 & 被使用的实验 \\
+    \midrule
+    \code{simulate\_episode} & G、H、I（主循环与 I-1）、J（bootstrap 模拟、隐含攻击率、预测带）、K \\
+    \code{predict\_ensemble} & （备用的向量化批量生成器） \\
+    \code{loglik\_complete} & G、H、I 主循环、I-1、I-3 \\
+    \code{loglik\_school} & I-2、J、K \\
+    \code{loglik\_incidence\_tvb} & L \\
+    \code{fit\_mle} & 全部实验 G--L \\
+    \code{numerical\_hessian} & 经 \code{fit\_mle} 间接；\code{profile\_r0} 直接 \\
+    \code{wald\_ci} & I、J \\
+    \code{r0\_delta\_ci} & H、I、J \\
+    \code{profile\_ci} & I、J（\code{profile\_r0} 包装） \\
+    \code{bootstrap\_ci} & I-1、J \\
+    \code{fp\_estimate} & H、I、J \\
+    \code{abc\_estimate} & H、I、J（\code{abc\_r0} 包装） \\
+    \code{mh\_sample} & H、I、J（\code{mcmc\_r0} 包装 / 直接） \\
+    \code{crps\_sample} & K \\
+    \code{fit\_ode\_lsq} & J（对照）、K（确定性管线） \\
+    \code{final\_size\_theory / deterministic\_solution / gillespie}（Stage1） & J（隐含攻击率、ODE 对照）、I-3（经 \code{gillespie\_daily}）、L（\code{fitted\_means} 递推思想） \\
+    \bottomrule
+  \end{tabular}
+  \caption{函数与实验的对应关系}
+  \label{tab:index}
+\end{table}
+
+\end{document}

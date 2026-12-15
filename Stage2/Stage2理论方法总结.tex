@@ -1,0 +1,256 @@
+% !TeX program = xelatex
+\documentclass[12pt]{ctexart}
+
+\usepackage[a4paper,margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage[hidelinks]{hyperref}
+
+\ctexset{
+  section = {format = \large\bfseries\heiti},
+  subsection = {format = \normalsize\bfseries\heiti},
+}
+
+\newcommand{\dinf}{p^{\mathrm{inf}}}
+\newcommand{\drec}{p^{\mathrm{rec}}}
+\newcommand{\Bin}{\mathrm{Bin}}
+
+\title{\textbf{Stage2 理论方法总结}\\[0.3em]
+\large 随机 SIR 模型的统计推断与真实数据分析（实验 G--L）}
+\author{概率与数理统计课程大作业}
+\date{2026 年 12 月}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文档总结 Stage2（实验 G--L）所使用的全部统计理论与方法。Stage1 建立了随机 SIR 模型并回答了``正问题''（给定参数、生成并研究轨迹性质）；Stage2 将其反向，回答``反问题''：给定一条观测轨迹，反推参数 $(\beta,\gamma)$ 并量化不确定性。全部方法共享同一个统计模型（$\Delta t=1$ 链二项过程），在此之上分成两条路线：以似然函数为核心的频率派方法（MLE、Wald、delta、profile、参数 bootstrap），以及以后验分布为核心的贝叶斯方法（ABC、MCMC）。此外还包括最终规模法（FP）这一理论反演捷径、确定性 ODE 最小二乘对照，以及预测与概率评分工具（CRPS、AIC/BIC）。
+\end{abstract}
+
+\tableofcontents
+
+\section{总体框架：从正问题到反问题}
+
+Stage1 的正问题是：给定参数 $(\beta,\gamma,I_0,N)$，模型生成轨迹，研究轨迹的统计性质（最终规模、峰值、灭绝概率等）。Stage2 的反问题是：给定观测轨迹（或其部分信息），推断产生它的参数。这一步的合法性完全建立在假设``数据是模型的一次实现''之上，因此 Stage2 的第一块理论工作就是把 Stage1 的模拟器改写为概率模型——即似然函数 $L(\theta) = P(\text{data} \mid \theta)$。
+
+推断方法在哲学上分为两条路线：
+\begin{itemize}
+  \item \textbf{频率派}：一切从似然函数出发。代表是极大似然估计（MLE）及其渐近理论（Fisher 信息、渐近正态性），区间构造依赖抽样分布（Wald 正态近似、profile 的 Wilks 定理、参数 bootstrap 的 Monte Carlo 模拟）。
+  \item \textbf{贝叶斯派}：从后验分布 $\pi(\theta\mid\mathrm{data}) \propto L(\theta)\,\pi(\theta)$ 出发，点估计取后验中位数，区间取后验分位数。Stage2 中用近似计算实现：ABC（近似贝叶斯计算）与 MCMC（Metropolis--Hastings 采样）。
+\end{itemize}
+此外，最终规模法（FP）利用 Stage1 的解析理论（最终规模方程）做参数反演，属于理论捷径，代价是统计性质不佳（详见 \ref{sec:fp}）。
+
+\section{统计模型：$\Delta t=1$ 链二项}
+
+时间离散到``天''，每天依次做两次二项抽样（先康复、后感染）：
+\begin{equation}
+  K_t \sim \Bin\bigl(I_{t-1},\ \drec\bigr),\qquad
+  y_t \sim \Bin\bigl(S_{t-1},\ \dinf\bigr),
+  \label{eq:cb}
+\end{equation}
+其中
+\begin{equation}
+  \drec = 1 - e^{-\gamma},\qquad
+  \dinf = 1 - e^{-\beta I_{t-1}/N},
+  \label{eq:probs}
+\end{equation}
+状态更新为 $S_t = S_{t-1} - y_t$，$I_t = I_{t-1} + y_t - K_t$。
+
+\textbf{两个二项概率的理论来源}：在连续时间马尔可夫链（CTMC）中，感染以速率 $\beta SI/N$ 发生，两次事件之间的等待时间服从指数分布，故 $\Delta t$ 天内``至少发生一次感染''的概率为 $1-e^{-\beta I \Delta t/N}$。链二项模型将其近似为``当天每个易感者独立地以 $\dinf$ 被感染''；当 $\Delta t$ 小、$p$ 小时近似良好。康复项同理。
+
+\textbf{马尔可夫结构}：第 $t$ 天的状态 $(S_t,I_t)$ 仅依赖前一天，整条轨迹的联合概率可逐天因子化。这是所有似然计算的出发点。
+
+\textbf{模型假设的代价}（实验 I 的 Gillespie 子实验）：当数据真正来自连续时间 CTMC（按天分箱观测）而似然仍用 $\Delta t=1$ 链二项时，95\% 区间覆盖率仅 13.6\%（$\beta$）/ 18.2\%（$R_0$）。链二项对宏观量（最终规模）误差很小，但作为推断层的概率模型在日级观测下并不充分——推断的可靠性被模型正确性所限制。
+
+\section{似然函数的三种形式}
+
+\subsection{完整数据似然（实验 G、H、I、K 的模拟对照）}
+
+若每日新增 $y_t$ 与康复数 $K_t$ 均可观测，则 $S_t$、$I_t$ 可完全反推，似然为两项二项概率之积的求和：
+\begin{equation}
+  \log L(\beta,\gamma) = \sum_t \Bigl[ \log \Bin(y_t; S_{t-1}, \dinf) + \log \Bin(K_t; I_{t-1}, \drec) \Bigr].
+  \label{eq:lik_complete}
+\end{equation}
+无隐变量、逐天条件独立，是最简单的情形，用作模拟实验与对照基准。
+
+\subsection{学校机制似然与 HMM 前向算法（实验 I 子实验、J、K）}
+
+1978 年寄宿学校流感只观测到每日``在床人数''$I_t$，易感人数 $S_t$ 隐藏，构成隐马尔可夫模型（HMM）：隐状态为 $S$，观测为 $I$。若暴力枚举全部隐藏轨迹，数量随天数指数爆炸；\textbf{前向算法}用动态规划将其压缩为多项式时间。定义
+\begin{equation}
+  \alpha_t(s) = P\bigl(S_t = s,\ I_1,\dots,I_t \ \big|\ \theta\bigr),
+\end{equation}
+递推关系为
+\begin{equation}
+  \alpha_t(s) = \sum_{s'} \alpha_{t-1}(s')\,
+    P\bigl(S_t=s,\ I_t \ \big|\ S_{t-1}=s',\ I_{t-1}\bigr).
+  \label{eq:forward}
+\end{equation}
+转移概率拆开：从 $s'$ 到 $s$ 意味着感染 $y = s'-s$ 人；同时 $I_t - I_{t-1} = y - K$，观测 $I_t$ 使康复数 $K = y - (I_t-I_{t-1})$ \textbf{被唯一确定}。于是
+\begin{equation}
+  P(\text{转移}) = \Bin\bigl(y;\ s',\ \dinf\bigr) \cdot \Bin\bigl(K;\ I_{t-1},\ \drec\bigr),
+\end{equation}
+最终似然为 $L = \sum_s \alpha_T(s)$。实现上全程在 log 域运算（logaddexp 求和、阶乘对数查表），避免下溢；对每个观测日只枚举可行的 $y$。
+
+\textbf{条件化陷阱}：若把``最终感染 $\le 512$''以状态下界 $s_{\mathrm{lower}} = N-512$ 硬性并入似然，等价于把额外信息（最终规模）条件化进模型，会显著改变 MLE（实测 $\hat R_0$ 从 3.14 漂移到 1.77）。这是``把检验信息塞进似然''的典型错误，主分析因此使用全状态空间似然。
+
+\subsection{仅发病率似然与时变传播率（实验 L，COVID）}
+
+湖北数据只有每日新增 $y_t$，无在床人数。为此做两个额外假设：感染期长度 $1/\gamma$ 固定（$\gamma$ 给定），感染人数按确定性递推 $I_t = I_{t-1} + y_t - \gamma I_{t-1}$ 重构；传染率 $\beta$ 为分段常数（变点 $cp$ 之前 $\beta_1$、之后 $\beta_2$），似然为
+\begin{equation}
+  \log L(\beta_1,\beta_2) = \sum_t \log \Bin\bigl(y_t;\ S_{t-1},\ 1-e^{-\beta(t) I_{t-1}/N}\bigr).
+  \label{eq:lik_tvb}
+\end{equation}
+这是``参数化干预效应''的最小实现，也是时变传播率假设检验（AIC/BIC 比较）的基础。
+
+\section{点估计方法}
+
+\subsection{极大似然估计（MLE）}
+
+最大化对数似然：$\hat\theta = \arg\max_\theta \ell(\theta)$。理论支柱是渐近正态性：在大样本下
+\begin{equation}
+  \hat\theta \ \dot\sim\ N\bigl(\theta_0,\ I(\theta_0)^{-1}\bigr),
+\end{equation}
+其中 $I(\theta_0) = -\mathbb{E}[\nabla^2\ell(\theta_0)]$ 是 Fisher 信息矩阵。实现中的三个理论性选择：
+\begin{itemize}
+  \item \textbf{log 空间参数化}（$\theta = (\log\beta,\log\gamma)$）：把 $(0,\infty)$ 上的约束参数化为无约束；似然在 log 尺度更接近二次形，正态近似与 Wald 区间更准；$\exp$ 自动保证参数为正。
+  \item \textbf{数值实现}：Nelder--Mead 粗搜（多个起点防局部极值）+ BFGS 精修；中心差分数值 Hessian 估计观测信息矩阵 $\hat J = -\nabla^2\ell(\hat\theta)$，标准误 $SE = \sqrt{\mathrm{diag}(\hat J^{-1})}$。
+  \item \textbf{抽样性质验证}（实验 G）：400 个数据集上偏差 $\approx 0.003$、log 空间 z 分数标准差 $\approx 0.98$，确认 MLE 无偏且 SE 校准良好。
+\end{itemize}
+
+\subsection{最终规模法（FP）与凸性放大}\label{sec:fp}
+
+理论来自 Stage1 的最终规模方程 $1 - z = e^{-R_0 z}$（$z$ 为最终感染比例）。反解得
+\begin{equation}
+  R_0 = -\frac{\ln(1-z)}{z},
+  \label{eq:fp}
+\end{equation}
+把观测攻击率 $\hat z = 512/763$ 代入即得点估计。标准误用 delta 法：攻击率视为二项比例，$\mathrm{Var}(\hat z) \approx z(1-z)/N$，则
+\begin{equation}
+  SE(R_0) = \left|\frac{dR_0}{dz}\right| SE(z),\qquad
+  \frac{dR_0}{dz} = \frac{z/(1-z) + \ln(1-z)}{z^2}.
+\end{equation}
+\textbf{Jensen 凸性放大}（实验 H 的核心发现）：变换 \eqref{eq:fp} 是凸函数，$\mathbb{E}[f(X)] \ge f(\mathbb{E}[X])$。$\hat z$ 本身仅有约 3.6\% 的模型偏差（链二项 vs 精确 CTMC，Stage1 实验 A），但 $R_0(z)$ 在 $z\approx0.94$ 处二阶导数约 281，把偏差放大为 $+0.87$ 的 $R_0$ 偏差，覆盖率仅 0.5\%。结论：最终规模法仅在攻击率测量准确且模型连续时间近似良好时才可用。
+
+\subsection{近似贝叶斯计算（ABC）}
+
+ABC 用``先验抽样 $\to$ 模拟 $\to$ 按汇总统计量距离筛选''逼近后验：接受的样本近似服从 $\pi(\theta \mid \rho(s, s_{\mathrm{obs}}) \le \varepsilon)$，当 $\varepsilon\to0$ 且 $s$ 充分时收敛到真后验。实现：宽先验 $\beta\sim U(0.4,4.0)$、$\gamma\sim U(0.15,1.2)$；汇总统计量取（最终规模$/N$、峰值$/N$、峰值日$/T$）；各分量除以标准差后取欧氏距离，接受距离最小的 2\%。\textbf{理论代价}：汇总统计量不是充分统计量时信息损失使后验变宽、可能偏移（实验 H 中区间最宽、偏差 $-0.14$；实验 J 中 $R_0$ 估计偏低至 2.36）。
+
+\subsection{Metropolis--Hastings MCMC}
+
+理论支柱：以任意提议分布 $q$ 构造的马尔可夫链，其平稳分布恰为目标后验 $\pi(\theta\mid\mathrm{data})$。Stage2 手写随机游走 MH：对称高斯提议，接受概率
+\begin{equation}
+  \alpha = \min\!\Bigl(1,\ \frac{\pi(\theta')}{\pi(\theta)}\Bigr)
+        = \min\!\Bigl(1,\ e^{\Delta\log\pi}\Bigr),
+\end{equation}
+前 3000 步每 200 步按接受率自适应调整步长（目标约 0.25：接受率过高说明步长太小、过低说明步长太大）。先验为 log 空间的弱先验 $N(0, 1.5^2)$。点估计取后验中位数，区间取 2.5\%/97.5\% 分位数。实验 J 接受率 0.20，链混合良好。
+
+\subsection{确定性 ODE 最小二乘（对照方法）}
+
+以确定性 SIR 方程的解对观测做最小二乘拟合：
+\begin{equation}
+  (\hat\beta,\hat\gamma,\hat I_0) = \arg\min \sum_t \bigl( I^{\mathrm{model}}_t - I^{\mathrm{obs}}_t \bigr)^2,
+\end{equation}
+用于与随机模型对照。注意：确定性轨迹与随机模型\textbf{均值}形状不同，对同一数据的最优拟合参数必然不同（实验 J：ODE 给出 $\beta=1.79$、$\gamma=0.455$，与 HMM-MLE 的 2.056/0.655 差异显著）。
+
+\section{区间构造}
+
+\subsection{Wald 区间（log 空间）}
+
+利用渐近正态性：$\theta \pm z_{1-\alpha/2}\,SE$，在 log 空间构造后取指数回原空间，得到\textbf{乘性}（对数正态形状）区间。适用于似然接近二次的情形。
+
+\subsection{Delta 法区间（$R_0$）}
+
+$R_0 = \beta/\gamma$，即 $\log R_0 = \log\beta - \log\gamma$ 是 log 空间参数的线性组合，故
+\begin{equation}
+  \mathrm{Var}(\log R_0) = v_{11} + v_{22} - 2v_{12},
+\end{equation}
+套正态分位即得区间。这是 log 空间参数化带来红利的直接例子。
+
+\subsection{Profile 似然区间与 Wilks 定理}
+
+理论依据是 Wilks 定理：在真参数处
+\begin{equation}
+  2\bigl[\ell(\hat\theta) - \ell(\theta_0)\bigr] \ \xrightarrow{\ d\ }\ \chi^2_1,
+\end{equation}
+故 95\% 置信域为 $\{\theta : 2[\ell(\hat\theta)-\ell(\theta)] \le \chi^2_1(0.95) = 3.84\}$，即似然下降不超过 $1.92$。对单参数构造 profile 似然
+\begin{equation}
+  \ell_p(\theta_1) = \sup_{\theta_2} \ell(\theta_1,\theta_2),
+\end{equation}
+区间为 $\{\theta_1 : 2[\ell(\hat\theta) - \ell_p(\theta_1)] \le \chi^2_{1,1-\alpha}\}$。实现：内层一维有界黄金分割做 sup，外层网格 + Brent 求根。优点是不依赖二次假设，区间可不对称，更贴合似然真实形状。实验 I 中 profile 与 Wald 数值几乎相同，符合二维光滑似然的预期。
+
+\subsection{参数 bootstrap 区间}
+
+理论基础是插件原理：$\hat\theta$ 的抽样分布未知，但在``真实参数 $=\hat\theta$''的模拟世界里重新生成数据并重估 $B$ 次，估计值的经验分布逼近真实抽样分布，取分位数作区间。实现中 $B=80$--$100$，并带退化拟合拒绝守卫（$\gamma\to0$ 的异常拟合丢弃）。
+
+\subsection{贝叶斯可信区间（ABC / MCMC 百分位）}
+
+后验样本的 2.5\%/97.5\% 分位数，直接来自 ABC 接受样本或 MCMC 链。实验 I 中 ABC 过度覆盖（区间宽、偏保守），MCMC 轻微欠覆盖。
+
+\section{预测与概率评分（实验 K 的理论核心）}
+
+\subsection{plug-in 预测与贝叶斯预测分布}
+
+预测分歧点在于\textbf{参数不确定性是否传播}：
+\begin{itemize}
+  \item plug-in 预测：把 $\hat\theta$ 当真值，只模拟过程随机性，预测分布为 $p(y^*\mid\hat\theta)$——预测带过窄；
+  \item 贝叶斯预测分布：把参数不确定性积分进去，
+  \begin{equation}
+    p(y^*\mid\mathrm{data}) = \int p(y^*\mid\theta)\, \pi(\theta\mid\mathrm{data})\, d\theta,
+  \end{equation}
+  预测带更宽、校准更好。实验 K 的 17\%--28\% 覆盖率即 plug-in 失败的量化证据；另有条件化模拟诊断：峰顶前后 $I_5$ 与 $I_{14}$ 相关仅 $-0.79$（$I_7$ 与 $I_{14}$ 为 $-0.88$），早期走势相似的疫情结局天差地别，窄带难以罩住。
+\end{itemize}
+
+\subsection{CRPS（连续分级概率评分）}
+
+\begin{equation}
+  \mathrm{CRPS}(F, x_{\mathrm{obs}}) =
+  \mathbb{E}|X - x_{\mathrm{obs}}| - \tfrac12\,\mathbb{E}|X - X'|,\qquad X,X'\overset{\mathrm{iid}}{\sim} F,
+\end{equation}
+样本版用经验平均估计两项期望。性质：\textbf{proper 评分规则}（报告真实预测分布才得最低期望分）；单位与被预测量相同（人数）；比 RMSE 更适合评价概率预测，且比覆盖率更能区分``宽度适中''与``盲目加宽''。
+
+\subsection{评估指标小结}
+
+偏差（$\mathbb{E}[\hat\theta]-\theta_0$）、RMSE、MAE、覆盖率（$\Pr(\theta_0\in\mathrm{CI})$，实验 I 用二项误差棒）、区间宽度、CRPS。模拟实验中的``暴发条件化''通过拒绝采样实现（保留最终规模 $\ge$ 截断值 38 的样本）。
+
+\section{模型选择：AIC 与 BIC（实验 L）}
+
+对嵌套的分段常数 $\beta$ 模型用信息准则比较：
+\begin{equation}
+  \mathrm{AIC} = 2k - 2\ell(\hat\theta),\qquad
+  \mathrm{BIC} = k\ln n - 2\ell(\hat\theta),
+\end{equation}
+$k$ 为参数个数（常数模型 $k=2$，分段模型 $k=3$），$n$ 为样本量。变点位置用网格搜索（对每个候选变点分别拟合取最优似然）。实验 L：$\Delta\mathrm{AIC}=+4845$ 强烈支持分段模型，变点在第 12 天（约 2020-02-05 封城干预生效），$R_0$ 从 2.33 降至 1.07。
+
+\section{实验与方法对照总表}
+
+\begin{table}[h]
+  \centering
+  \small
+  \begin{tabular}{@{}p{2.6cm}p{10.6cm}@{}}
+    \toprule
+    实验 & 所用理论方法 \\
+    \midrule
+    G（MLE 抽样性质） & 完整数据似然；log 空间 MLE（NM+BFGS、数值 Hessian）；Wald SE；渐近正态性与 z 分数校准检验；暴发条件化（拒绝采样，最终规模 $\ge38$） \\
+    H（四方法对比） & MLE；FP（最终规模方程反演 + delta 法）；ABC（拒绝式 + 汇总统计量）；MCMC（MH + 自适应步长）；偏差/RMSE/覆盖率/宽度评估；Jensen 凸性放大机理 \\
+    I（覆盖率验证） & Wald、delta、profile（Wilks 阈值 1.92）、参数 bootstrap 分位数；ABC/MCMC 百分位区间；二项误差棒；三个子实验：bootstrap（$B{=}80$）、学校 HMM 仅观测 $I_t$、Gillespie 模型误设检验 \\
+    J（流感 1978） & HMM 前向算法精确似然；MLE、Wald、delta、profile、参数 bootstrap（$B{=}100$）、MCMC（8000 次迭代）、ABC、FP；最终规模方程隐含攻击率核对；$s_{\mathrm{lower}}$ 条件化敏感性；$P(\text{暴发}\mid\text{前}k\text{天})$（MAP + 滤波状态初始化 + 前向模拟）；ODE LSQ 对照 \\
+    K（样本外预测） & 前 $k$ 天 HMM-MLE；HMM 滤波分布初始化；plug-in 系综预测；RMSE/MAE/覆盖率/CRPS；条件相关诊断 $\mathrm{corr}(I_k,I_{14})$；确定性 ODE 外推对照 \\
+    L（时变 $\beta$，COVID） & 分段常数 $\beta$ 似然（$\gamma$ 固定、$I$ 确定性递推重构）；变点网格搜索；AIC/BIC 模型选择 \\
+    \bottomrule
+  \end{tabular}
+  \caption{实验 G--L 与理论方法对照}
+  \label{tab:methods}
+\end{table}
+
+\section{理论层面的关键发现}
+
+\begin{enumerate}
+  \item \textbf{MLE 的性质}：链二项模型上无偏、SE 校准良好；MCMC 表现相当；ABC 因汇总统计量非充分而偏保守；参数 bootstrap 与 Wald 相当。
+  \item \textbf{FP 的凸性放大}：变换 $R_0=-\ln(1-z)/z$ 的曲率（$z\approx0.94$ 处二阶导 $\approx281$）把 3.6\% 的攻击率偏差放大为约 29\% 的 $R_0$ 偏差（Jensen 效应）——``先估最终规模再反解 $R_0$''必须谨慎。
+  \item \textbf{模型误设的上限}：$\Delta t=1$ 链二项在日级 CTMC 数据下覆盖率仅 13.6\%；对宏观量误差小、对推断不可靠——推断准确性被模型正确性锁死。
+  \item \textbf{模型--数据张力}：流感数据形状拟合 $\hat R_0\approx3.1$ 与攻击率 512/763 隐含的 $R_0\approx1.66$ 不能在同一链二项模型下同时吻合；COVID 数据则强烈支持时变传播率（$\Delta\mathrm{AIC}=+4845$）。
+  \item \textbf{预测的方法论教训}：plug-in 的 95\% 区间覆盖率仅 17\%--28\%，概率预测必须传播参数不确定性（贝叶斯预测分布）——这是本阶段最有实践价值的方法论结论。
+\end{enumerate}
+
+\end{document}

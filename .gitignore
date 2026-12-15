@@ -1,0 +1,11 @@
+# 课程范例 final report（参考文件，不上传）
+1-final report-*
+7-final report-*
+11-final report-*
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# Office 临时锁文件
+~$*
